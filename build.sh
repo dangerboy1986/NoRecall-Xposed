@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build NoRecall 1.0.0 (libxposed Modern API 102, arm64-v8a only)
+# Build NoRecall 1.0.1 (libxposed Modern API 102, arm64-v8a only)
 #
 # Required environment variables:
 #   ANDROID_HOME / ANDROID_SDK_ROOT   Android SDK with platform 35 & build-tools 35.0.0
@@ -14,7 +14,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 PROJ="$ROOT/app/src/main"
 OUT="$ROOT/build/manual"
-FINAL="$ROOT/releases/NoRecall-1.0.0-arm64.apk"
+FINAL="$ROOT/releases/NoRecall-1.0.1-arm64.apk"
 
 SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
 NDK="${ANDROID_NDK_HOME:-${NDK_DIR:-}}"
@@ -62,7 +62,7 @@ echo "[2/6] aapt2 compile + link"
   -R "$OUT/obj"/*.flat \
   --auto-add-overlay \
   --min-sdk-version 28 --target-sdk-version 35 \
-  --version-code 100 --version-name 1.0.0
+  --version-code 101 --version-name 1.0.1
 
 echo "[3/6] javac"
 CP="$AJAR;$XPOSED"

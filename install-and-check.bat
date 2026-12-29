@@ -3,10 +3,10 @@ chcp 65001 >nul
 setlocal
 
 set "ADB=adb"
-set "APK=%~dp0releases\NoRecall-1.0.0-arm64.apk"
+set "APK=%~dp0releases\NoRecall-1.0.1-arm64.apk"
 
 echo ============================================================
-echo  NoRecall 1.0.0 (libxposed API 102) - Install ^& Verify
+echo  NoRecall 1.0.1 (libxposed API 102) - Install ^& Verify
 echo ============================================================
 where "%ADB%" >nul 2>nul
 if errorlevel 1 (

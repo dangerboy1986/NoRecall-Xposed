@@ -42,8 +42,9 @@ static constexpr const char* SYM_OUTGOING[] = {
 };
 static constexpr int SYM_OUTGOING_COUNT = sizeof(SYM_OUTGOING) / sizeof(SYM_OUTGOING[0]);
 
-// native -> Dart 的两个出口：撤回本质是服务端把消息 status 同步为 5，
-// 在这两个出口把消息对象的 "status":5 中和为 "status":0，UI 就不会显示「已撤回」
+// native -> Dart 的两个出口：撤回本质是服务端把消息 status 同步为 5。
+// 在这两个出口把原消息 status 中和为 0 并追加「（这是被撤回）」保留原文，
+// 同时注入一条 status 仍为 5 的派生提示消息，让「已撤回一条消息」照常显示。
 static constexpr const char* SYM_UNIFIED_CB[] = {
     "_Z17onUnifiedCallbackPKcS0_Pv",
 };
@@ -126,14 +127,101 @@ static size_t find_inner_content_insert(const char* s, size_t start, size_t end)
     return NONE;
 }
 
+// 撤回提示消息的固定派生 ID 后缀：保证同一原消息不会产生多条提示
+static constexpr char TIP_ID_SUFFIX[] = "_norecall_tip";
+static constexpr size_t TIP_ID_SUFFIX_LEN = sizeof(TIP_ID_SUFFIX) - 1;
+
+/** 在 JSON 对象副本里按 key 找到其字符串值的起止下标（不含引号） */
+static bool find_str_value(const char* s, size_t len, const char* key,
+                           size_t* val_s, size_t* val_e) {
+    size_t klen = std::strlen(key);
+    for (size_t i = 0; i + klen + 2 < len; ++i) {
+        if (s[i] != '"' || std::memcmp(s + i + 1, key, klen) != 0 || s[i + 1 + klen] != '"')
+            continue;
+        size_t k = skip_json_ws(s, i + klen + 2, len);
+        if (k >= len || s[k] != ':') continue;
+        size_t v = skip_json_ws(s, k + 1, len);
+        if (v >= len || s[v] != '"') continue;
+        size_t ve = find_string_end(s, v + 1, len);
+        if (ve == NONE) return false;
+        *val_s = v + 1;
+        *val_e = ve;
+        return true;
+    }
+    return false;
+}
+
+/**
+ * 克隆一条 status:5 的消息作为「已撤回一条消息」提示：
+ * - msgId 追加固定派生后缀（幂等、不与原消息冲突）
+ * - msgTime + 1（排在原消息之后）
+ * - meta.persistent 置 false（不写入本地库，读取时由本模块动态重建）
+ * - status 保持 5，让 Flutter 的 RecalledMessageWidget 照常显示撤回提示
+ */
+static char* build_recall_tip_clone(const char* s, size_t start, size_t end) {
+    size_t len = end - start + 1;
+    char* c = static_cast<char*>(std::malloc(len + 128));
+    if (!c) return nullptr;
+    std::memcpy(c, s + start, len);
+    c[len] = '\0';
+
+    size_t ms, me;
+    if (!find_str_value(c, len, "msgId", &ms, &me)) { std::free(c); return nullptr; }
+    if (me >= ms && me - ms >= TIP_ID_SUFFIX_LEN &&
+        std::memcmp(c + me - TIP_ID_SUFFIX_LEN, TIP_ID_SUFFIX, TIP_ID_SUFFIX_LEN) == 0) {
+        std::free(c); return nullptr; // 已是派生的提示消息
+    }
+    // 在 msgId 结束引号前追加后缀
+    std::memmove(c + me + TIP_ID_SUFFIX_LEN, c + me, len - me + 1);
+    std::memcpy(c + me, TIP_ID_SUFFIX, TIP_ID_SUFFIX_LEN);
+    len += TIP_ID_SUFFIX_LEN;
+
+    static constexpr char TIME_KEY[] = "\"msgTime\"";
+        for (size_t i = 0; i + sizeof(TIME_KEY) - 1 < len; ++i) {
+        if (std::memcmp(c + i, TIME_KEY, sizeof(TIME_KEY) - 1) != 0) continue;
+        size_t v = skip_json_ws(c, i + sizeof(TIME_KEY) - 1, len);
+        if (v >= len || c[v] != ':') continue;
+        v = skip_json_ws(c, v + 1, len);
+        if (v >= len || c[v] < '0' || c[v] > '9') continue;
+        size_t ve = v;
+        while (ve < len && c[ve] >= '0' && c[ve] <= '9') ++ve;
+        unsigned long long t = 0;
+        for (size_t j = v; j < ve; ++j) t = t * 10 + static_cast<unsigned>(c[j] - '0');
+        char num[32];
+        int n = std::snprintf(num, sizeof(num), "%llu", t + 1);
+        if (n > 0 && static_cast<size_t>(n) == ve - v) {
+            std::memcpy(c + v, num, n);
+        } else if (n > 0) {
+            std::memmove(c + v + n, c + ve, len - ve + 1);
+            std::memcpy(c + v, num, n);
+            len += static_cast<size_t>(n) - (ve - v);
+        }
+        break;
+    }
+
+    static constexpr char PERSIST_OLD[] = "\"persistent\":true";
+    static constexpr char PERSIST_NEW[] = "\"persistent\":false";
+    char* pp = std::strstr(c, PERSIST_OLD);
+    if (pp) {
+        std::memmove(pp + sizeof(PERSIST_NEW) - 1, pp + sizeof(PERSIST_OLD) - 1,
+                     len - static_cast<size_t>(pp - c) - (sizeof(PERSIST_OLD) - 1) + 1);
+        std::memcpy(pp, PERSIST_NEW, sizeof(PERSIST_NEW) - 1);
+        len += sizeof(PERSIST_NEW) - sizeof(PERSIST_OLD);
+    }
+    return c;
+}
+
 /**
  * 对 onEventCallback / onUnifiedCallback 的 JSON：
- * 1) 把消息对象的 "status":5 改成 "status":0；
- * 2) 在同一消息对象的 content 内层 JSON 的 "content" 文本末尾追加「（这是被撤回）」。
- * 只做结构层扫描 + 原地定点编辑，不重建 JSON、不引入 C++ STL，且幂等。
+ * 1) 把原消息对象的 "status":5 改成 "status":0；
+ * 2) 在原消息 content 内层 JSON 的 "content" 文本末尾追加「（这是被撤回）」；
+ * 3) 在同一数组内紧跟原消息插入一条派生提示消息（status 仍为 5），
+ *    使 App 原有的「已撤回一条消息」提示也能同时显示。
+ * 纯字节级结构扫描 + 定点编辑，不重建 JSON、不引入 C++ STL，且幂等。
  */
-static char* neutralize_recalled_status(const char* content, int* out_marks) {
+static char* neutralize_recalled_status(const char* content, int* out_marks, int* out_tips) {
     if (out_marks) *out_marks = 0;
+    if (out_tips) *out_tips = 0;
     if (!content) return nullptr;
     if (!std::strstr(content, "\"status\"")) return nullptr;
     if (!std::strstr(content, "\"msgId\"") &&
@@ -142,28 +230,55 @@ static char* neutralize_recalled_status(const char* content, int* out_marks) {
 
     size_t len = std::strlen(content);
     constexpr int MAX_EDITS = 128;
+    constexpr int MAX_CLONES = 16;
     struct Edit { size_t pos; bool insert; };
     Edit edits[MAX_EDITS];
     int n_edits = 0;
 
-    struct Obj { size_t status_pos; size_t content_s; size_t content_e; };
+    struct Clone { size_t pos; char* data; };
+    Clone clones[MAX_CLONES];
+    int n_clones = 0;
+
+    struct Obj {
+        size_t obj_start, obj_end;
+        size_t status_pos, content_s, content_e;
+        bool in_array, is_tip;
+    };
     Obj stack[32];
+    char containers[32];
     int depth = 0;
 
     size_t i = 0;
     while (i < len) {
         char c = content[i];
         if (c == '{') {
-            if (depth < 32) stack[depth++] = {NONE, NONE, NONE};
+            if (depth < 32) {
+                bool in_arr = (depth > 0 && containers[depth - 1] == '[');
+                containers[depth] = '{';
+                stack[depth++] = {i, NONE, NONE, NONE, NONE, in_arr, false};
+            }
             ++i;
             continue;
         }
-        if (c == '}') {
-            if (depth > 0 && n_edits < MAX_EDITS) {
+        if (c == '[') {
+            if (depth < 32) containers[depth++] = '[';
+            ++i;
+            continue;
+        }
+        if (c == '}' || c == ']') {
+            if (depth > 0 && containers[depth - 1] == '{') {
                 Obj o = stack[--depth];
-                if (o.status_pos != NONE && o.content_s != NONE) {
-                    size_t ins = find_inner_content_insert(content, o.content_s, o.content_e);
-                    if (ins != NONE) edits[n_edits++] = {ins, true};
+                o.obj_end = i;
+                if (!o.is_tip && o.status_pos != NONE && n_edits + 2 <= MAX_EDITS) {
+                    edits[n_edits++] = {o.status_pos, false};
+                    if (o.content_s != NONE) {
+                        size_t ins = find_inner_content_insert(content, o.content_s, o.content_e);
+                        if (ins != NONE) edits[n_edits++] = {ins, true};
+                    }
+                    if (o.in_array && n_clones < MAX_CLONES) {
+                        char* cdata = build_recall_tip_clone(content, o.obj_start, o.obj_end);
+                        if (cdata) clones[n_clones++] = {o.obj_end + 1, cdata};
+                    }
                 }
             } else if (depth > 0) {
                 --depth;
@@ -180,16 +295,27 @@ static char* neutralize_recalled_status(const char* content, int* out_marks) {
                 size_t v = skip_json_ws(content, k + 1, len);
                 bool is_status = (e - s == 6 && std::memcmp(content + s, "status", 6) == 0);
                 bool is_content = (e - s == 7 && std::memcmp(content + s, "content", 7) == 0);
-                if (is_status && v < len && content[v] == '5' && n_edits < MAX_EDITS) {
-                    size_t r = skip_json_ws(content, v + 1, len);
-                    if (r < len && (content[r] == ',' || content[r] == '}' || content[r] == ']')) {
-                        edits[n_edits++] = {v, false};
-                        if (depth > 0 && stack[depth - 1].status_pos == NONE)
-                            stack[depth - 1].status_pos = v;
-                    }
-                } else if (is_content && v < len && content[v] == '"') {
+                bool is_msgid = (e - s == 5 && std::memcmp(content + s, "msgId", 5) == 0);
+                if (is_msgid && v < len && content[v] == '"' &&
+                    depth > 0 && containers[depth - 1] == '{') {
                     size_t ve = find_string_end(content, v + 1, len);
-                    if (ve != NONE && depth > 0 && stack[depth - 1].content_s == NONE) {
+                    if (ve != NONE && ve >= v + 1 + TIP_ID_SUFFIX_LEN &&
+                        std::memcmp(content + ve - TIP_ID_SUFFIX_LEN,
+                                    TIP_ID_SUFFIX, TIP_ID_SUFFIX_LEN) == 0) {
+                        stack[depth - 1].is_tip = true;
+                    }
+                }
+                if (is_status && v < len && content[v] == '5') {
+                    size_t r = skip_json_ws(content, v + 1, len);
+                    if (r < len && (content[r] == ',' || content[r] == '}' || content[r] == ']') &&
+                        depth > 0 && containers[depth - 1] == '{' &&
+                        stack[depth - 1].status_pos == NONE) {
+                        stack[depth - 1].status_pos = v;
+                    }
+                } else if (is_content && v < len && content[v] == '"' &&
+                           depth > 0 && containers[depth - 1] == '{') {
+                    size_t ve = find_string_end(content, v + 1, len);
+                    if (ve != NONE && stack[depth - 1].content_s == NONE) {
                         stack[depth - 1].content_s = v + 1;
                         stack[depth - 1].content_e = ve;
                     }
@@ -201,17 +327,24 @@ static char* neutralize_recalled_status(const char* content, int* out_marks) {
         }
         ++i;
     }
-    if (n_edits == 0) return nullptr;
+    if (n_edits == 0) {
+        for (int j = 0; j < n_clones; ++j) std::free(clones[j].data);
+        return nullptr;
+    }
 
     int n_marks = 0;
     for (int j = 0; j < n_edits; ++j) if (edits[j].insert) ++n_marks;
 
     size_t cap = len + static_cast<size_t>(n_marks) * RECALL_MARK_LEN + 1;
+    for (int j = 0; j < n_clones; ++j) cap += std::strlen(clones[j].data) + 1;
     char* buf = static_cast<char*>(std::malloc(cap));
-    if (!buf) return nullptr;
+    if (!buf) {
+        for (int j = 0; j < n_clones; ++j) std::free(clones[j].data);
+        return nullptr;
+    }
     std::memcpy(buf, content, len + 1);
 
-    // 从后往前应用编辑，前面的偏移不受影响
+    // 编辑按位置升序排序，然后从后往前应用，前面的偏移不受影响
     for (int j = n_edits - 1; j > 0; --j) {
         for (int k = 0; k < j; ++k) {
             if (edits[k].pos < edits[j].pos) {
@@ -226,11 +359,33 @@ static char* neutralize_recalled_status(const char* content, int* out_marks) {
             std::memmove(buf + p + RECALL_MARK_LEN, buf + p, len - p + 1);
             std::memcpy(buf + p, RECALL_MARK, RECALL_MARK_LEN);
             len += RECALL_MARK_LEN;
+            for (int c = 0; c < n_clones; ++c)
+                if (clones[c].pos > p) clones[c].pos += RECALL_MARK_LEN;
         } else {
             buf[p] = '0';
         }
     }
+
+    // 克隆按插入点降序插入，避免影响前面的偏移
+    for (int j = n_clones - 1; j > 0; --j) {
+        for (int k = 0; k < j; ++k) {
+            if (clones[k].pos < clones[j].pos) {
+                Clone tmp = clones[k]; clones[k] = clones[j]; clones[j] = tmp;
+            }
+        }
+    }
+    for (int j = 0; j < n_clones; ++j) {
+        size_t p = clones[j].pos;
+        size_t clen = std::strlen(clones[j].data);
+        if (p > len || p == NONE) { std::free(clones[j].data); continue; }
+        std::memmove(buf + p + 1 + clen, buf + p, len - p + 1);
+        buf[p] = ',';
+        std::memcpy(buf + p + 1, clones[j].data, clen);
+        len += clen + 1;
+        std::free(clones[j].data);
+    }
     if (out_marks) *out_marks = n_marks;
+    if (out_tips) *out_tips = n_clones;
     return buf;
 }
 
@@ -240,13 +395,14 @@ static void norecall_unified_cb(const char* result, const char* content, void* e
     int calls = __atomic_add_fetch(&g_unified_calls, 1, __ATOMIC_RELAXED);
     if (calls <= 2)
         LOGI("UNIFIED CB ENTER #%d content_len=%zu", calls, content ? std::strlen(content) : 0);
-    int marks = 0;
-    char* buf = neutralize_recalled_status(content, &marks);
+    int marks = 0, tips = 0;
+    char* buf = neutralize_recalled_status(content, &marks, &tips);
     int cnt = 0;
     if (buf) {
         cnt = __atomic_add_fetch(&g_neutralized, 1, __ATOMIC_RELAXED);
         if (cnt <= 5 || cnt % 20 == 0)
-            LOGI("NEUTRALIZED+MARKED marks=%d in onUnifiedCallback (count=%d)", marks, cnt);
+            LOGI("NEUTRALIZED+MARKED+TIP marks=%d tips=%d in onUnifiedCallback (count=%d)",
+                 marks, tips, cnt);
     }
     g_orig_unified(result, buf ? buf : content, extra);
     if (buf) std::free(buf);
@@ -258,13 +414,14 @@ static void norecall_event_cb(const char* content, void* extra) {
     int calls = __atomic_add_fetch(&g_event_calls, 1, __ATOMIC_RELAXED);
     if (calls <= 2)
         LOGI("EVENT CB ENTER #%d len=%zu", calls, content ? std::strlen(content) : 0);
-    int marks = 0;
-    char* buf = neutralize_recalled_status(content, &marks);
+    int marks = 0, tips = 0;
+    char* buf = neutralize_recalled_status(content, &marks, &tips);
     int cnt = 0;
     if (buf) {
         cnt = __atomic_add_fetch(&g_neutralized, 1, __ATOMIC_RELAXED);
         if (cnt <= 5 || cnt % 20 == 0)
-            LOGI("NEUTRALIZED+MARKED marks=%d in onEventCallback (count=%d)", marks, cnt);
+            LOGI("NEUTRALIZED+MARKED+TIP marks=%d tips=%d in onEventCallback (count=%d)",
+                 marks, tips, cnt);
     }
     g_orig_event(buf ? buf : content, extra);
     if (buf) std::free(buf);
