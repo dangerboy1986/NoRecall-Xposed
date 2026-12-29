@@ -98,18 +98,21 @@ static bool contains_bytes(const char* s, size_t start, size_t end,
 }
 
 /**
- * 在 msg.content 的字符串内容里定位内层 \"content\":\"<TEXT>\" 的结束引号位置，
- * 也就是应该插入「（这是被撤回）」的偏移。
- * msg.content 形如：{\"content\":\"原文\",\"contentZhTw\":\"\",...}
+ * 在 msg.content 的内层 JSON 字符串里定位应插入「（这是被撤回）」的偏移：
+ * - 文本消息：\"content\":\"<TEXT>\" 的结束引号前（追加在正文末尾）
+ * - 文件消息：\"name\":\"<FILENAME>.<EXT>\" 的扩展名点号前（保留扩展名，不影响下载/打开）
+ * - 图片等无可读文件名的消息：返回 NONE，由伴随文本标记兜底
  */
-static size_t find_inner_content_insert(const char* s, size_t start, size_t end) {
-    static constexpr char PAT[] = "\\\"content\\\":\\\"";
-    constexpr size_t PAT_LEN = sizeof(PAT) - 1; // 14
+static size_t find_inner_mark_insert(const char* s, size_t start, size_t end) {
+    static constexpr char CONTENT_PAT[] = "\\\"content\\\":\\\"";
+    static constexpr char NAME_PAT[] = "\\\"name\\\":\\\"";
+    constexpr size_t CONTENT_LEN = sizeof(CONTENT_PAT) - 1; // 14
+    constexpr size_t NAME_LEN = sizeof(NAME_PAT) - 1;       // 11
     if (contains_bytes(s, start, end, RECALL_MARK, RECALL_MARK_LEN)) return NONE;
 
-    for (size_t p = start; p + PAT_LEN <= end; ++p) {
-        if (std::memcmp(s + p, PAT, PAT_LEN) != 0) continue;
-        size_t j = p + PAT_LEN;
+    for (size_t p = start; p + CONTENT_LEN <= end; ++p) {
+        if (std::memcmp(s + p, CONTENT_PAT, CONTENT_LEN) != 0) continue;
+        size_t j = p + CONTENT_LEN;
         while (j < end) {
             if (s[j] == '\\') {
                 if (j + 1 < end && s[j + 1] == '"') {
@@ -124,12 +127,50 @@ static size_t find_inner_content_insert(const char* s, size_t start, size_t end)
             ++j;
         }
     }
+
+    for (size_t p = start; p + NAME_LEN <= end; ++p) {
+        if (std::memcmp(s + p, NAME_PAT, NAME_LEN) != 0) continue;
+        size_t j = p + NAME_LEN;
+        size_t dot = NONE;
+        while (j < end) {
+            if (s[j] == '\\') {
+                if (j + 1 < end && s[j + 1] == '"') {
+                    size_t k = skip_json_ws(s, j + 2, end);
+                    if (k >= end || s[k] == ',' || s[k] == '}') {
+                        if (dot != NONE && dot > p + NAME_LEN && dot + 1 < j && j - dot <= 9) {
+                            bool ext_ok = true;
+                            for (size_t t = dot + 1; t < j; ++t) {
+                                char ch = s[t];
+                                if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                                      (ch >= '0' && ch <= '9'))) {
+                                    ext_ok = false;
+                                    break;
+                                }
+                            }
+                            if (ext_ok) return dot;
+                        }
+                        return NONE;
+                    }
+                    j += 2;
+                    continue;
+                }
+                if (j + 1 < end && s[j + 1] == '.') dot = j + 1;
+                j += (j + 1 < end) ? 2 : 1;
+                continue;
+            }
+            if (s[j] == '.') dot = j;
+            ++j;
+        }
+    }
     return NONE;
 }
 
 // 撤回提示消息的固定派生 ID 后缀：保证同一原消息不会产生多条提示
 static constexpr char TIP_ID_SUFFIX[] = "_norecall_tip";
 static constexpr size_t TIP_ID_SUFFIX_LEN = sizeof(TIP_ID_SUFFIX) - 1;
+// 无可读文件名的附件（图片等） companion 文本标记的固定派生 ID 后缀
+static constexpr char MARK_ID_SUFFIX[] = "_norecall_mark";
+static constexpr size_t MARK_ID_SUFFIX_LEN = sizeof(MARK_ID_SUFFIX) - 1;
 
 /** 在 JSON 对象副本里按 key 找到其字符串值的起止下标（不含引号） */
 static bool find_str_value(const char* s, size_t len, const char* key,
@@ -152,32 +193,73 @@ static bool find_str_value(const char* s, size_t len, const char* key,
 }
 
 /**
- * 克隆一条 status:5 的消息作为「已撤回一条消息」提示：
- * - msgId 追加固定派生后缀（幂等、不与原消息冲突）
- * - msgTime + 1（排在原消息之后）
- * - meta.persistent 置 false（不写入本地库，读取时由本模块动态重建）
- * - status 保持 5，让 Flutter 的 RecalledMessageWidget 照常显示撤回提示
+ * 克隆一条 status:5 的消息作为派生消息：
+ * - tip：status 保持 5，触发 App 原生「已撤回一条消息」提示
+ * - as_text_mark：改造成一条文本消息（内容为「（这是被撤回）」），
+ *   用于图片等没有可读文件名、无法在附件卡片上直接追加后缀的消息
+ * 共同点：msgId 追加固定派生后缀（幂等）、msgTime 顺延、meta.persistent 置 false
  */
-static char* build_recall_tip_clone(const char* s, size_t start, size_t end) {
+static char* build_derived_message(const char* s, size_t start, size_t end,
+                                   const char* suffix, size_t suffix_len,
+                                   bool as_text_mark, int time_delta) {
     size_t len = end - start + 1;
-    char* c = static_cast<char*>(std::malloc(len + 128));
+    char* c = static_cast<char*>(std::malloc(len + 256));
     if (!c) return nullptr;
     std::memcpy(c, s + start, len);
     c[len] = '\0';
 
     size_t ms, me;
     if (!find_str_value(c, len, "msgId", &ms, &me)) { std::free(c); return nullptr; }
-    if (me >= ms && me - ms >= TIP_ID_SUFFIX_LEN &&
-        std::memcmp(c + me - TIP_ID_SUFFIX_LEN, TIP_ID_SUFFIX, TIP_ID_SUFFIX_LEN) == 0) {
-        std::free(c); return nullptr; // 已是派生的提示消息
+    if (me >= ms && me - ms >= suffix_len &&
+        std::memcmp(c + me - suffix_len, suffix, suffix_len) == 0) {
+        std::free(c); return nullptr; // 已是派生消息
     }
-    // 在 msgId 结束引号前追加后缀
-    std::memmove(c + me + TIP_ID_SUFFIX_LEN, c + me, len - me + 1);
-    std::memcpy(c + me, TIP_ID_SUFFIX, TIP_ID_SUFFIX_LEN);
-    len += TIP_ID_SUFFIX_LEN;
+    std::memmove(c + me + suffix_len, c + me, len - me + 1);
+    std::memcpy(c + me, suffix, suffix_len);
+    len += suffix_len;
+
+    if (as_text_mark) {
+        char markval[128];
+        int mn = std::snprintf(markval, sizeof(markval),
+            "{\\\"content\\\":\\\"%s\\\",\\\"contentZhTw\\\":\\\"\\\",\\\"contentEnUs\\\":\\\"\\\",\\\"properties\\\":{}}",
+            RECALL_MARK);
+        size_t cs, ce;
+        if (mn > 0 && find_str_value(c, len, "content", &cs, &ce)) {
+            size_t mvlen = static_cast<size_t>(mn);
+            std::memmove(c + cs + mvlen, c + ce, len - ce + 1);
+            std::memcpy(c + cs, markval, mvlen);
+            len += mvlen - (ce - cs);
+        }
+        // msgType 改为 1（文本）
+        char* tp = std::strstr(c, "\"msgType\"");
+        if (tp) {
+            size_t v = skip_json_ws(c, static_cast<size_t>(tp - c) + 9, len);
+            if (v < len && c[v] == ':') {
+                v = skip_json_ws(c, v + 1, len);
+                if (v < len && c[v] >= '0' && c[v] <= '9') {
+                    size_t ve = v + 1;
+                    while (ve < len && c[ve] >= '0' && c[ve] <= '9') ++ve;
+                    c[v] = '1';
+                    if (ve > v + 1) {
+                        std::memmove(c + v + 1, c + ve, len - ve + 1);
+                        len -= ve - v - 1;
+                    }
+                }
+            }
+        }
+        // status 改为 0（正常显示标记文本）
+        char* sp = std::strstr(c, "\"status\"");
+        if (sp) {
+            size_t v = skip_json_ws(c, static_cast<size_t>(sp - c) + 8, len);
+            if (v < len && c[v] == ':') {
+                v = skip_json_ws(c, v + 1, len);
+                if (v < len && c[v] >= '0' && c[v] <= '9') c[v] = '0';
+            }
+        }
+    }
 
     static constexpr char TIME_KEY[] = "\"msgTime\"";
-        for (size_t i = 0; i + sizeof(TIME_KEY) - 1 < len; ++i) {
+    for (size_t i = 0; i + sizeof(TIME_KEY) - 1 < len; ++i) {
         if (std::memcmp(c + i, TIME_KEY, sizeof(TIME_KEY) - 1) != 0) continue;
         size_t v = skip_json_ws(c, i + sizeof(TIME_KEY) - 1, len);
         if (v >= len || c[v] != ':') continue;
@@ -188,7 +270,7 @@ static char* build_recall_tip_clone(const char* s, size_t start, size_t end) {
         unsigned long long t = 0;
         for (size_t j = v; j < ve; ++j) t = t * 10 + static_cast<unsigned>(c[j] - '0');
         char num[32];
-        int n = std::snprintf(num, sizeof(num), "%llu", t + 1);
+        int n = std::snprintf(num, sizeof(num), "%llu", t + static_cast<unsigned>(time_delta));
         if (n > 0 && static_cast<size_t>(n) == ve - v) {
             std::memcpy(c + v, num, n);
         } else if (n > 0) {
@@ -230,12 +312,12 @@ static char* neutralize_recalled_status(const char* content, int* out_marks, int
 
     size_t len = std::strlen(content);
     constexpr int MAX_EDITS = 128;
-    constexpr int MAX_CLONES = 16;
+    constexpr int MAX_CLONES = 32;
     struct Edit { size_t pos; bool insert; };
     Edit edits[MAX_EDITS];
     int n_edits = 0;
 
-    struct Clone { size_t pos; char* data; };
+    struct Clone { size_t pos; char* data; bool is_mark; };
     Clone clones[MAX_CLONES];
     int n_clones = 0;
 
@@ -271,13 +353,25 @@ static char* neutralize_recalled_status(const char* content, int* out_marks, int
                 o.obj_end = i;
                 if (!o.is_tip && o.status_pos != NONE && n_edits + 2 <= MAX_EDITS) {
                     edits[n_edits++] = {o.status_pos, false};
+                    bool has_mark = false;
                     if (o.content_s != NONE) {
-                        size_t ins = find_inner_content_insert(content, o.content_s, o.content_e);
-                        if (ins != NONE) edits[n_edits++] = {ins, true};
+                        size_t ins = find_inner_mark_insert(content, o.content_s, o.content_e);
+                        if (ins != NONE) {
+                            edits[n_edits++] = {ins, true};
+                            has_mark = true;
+                        }
                     }
-                    if (o.in_array && n_clones < MAX_CLONES) {
-                        char* cdata = build_recall_tip_clone(content, o.obj_start, o.obj_end);
-                        if (cdata) clones[n_clones++] = {o.obj_end + 1, cdata};
+                    if (o.in_array && n_clones + 2 <= MAX_CLONES) {
+                        bool need_companion = !has_mark;
+                        // 先放 tip、再放 companion：同位置插入时 companion 会排在 tip 前面
+                        char* tdata = build_derived_message(content, o.obj_start, o.obj_end,
+                            TIP_ID_SUFFIX, TIP_ID_SUFFIX_LEN, false, need_companion ? 2 : 1);
+                        if (tdata) clones[n_clones++] = {o.obj_end + 1, tdata, false};
+                        if (need_companion) {
+                            char* mdata = build_derived_message(content, o.obj_start, o.obj_end,
+                                MARK_ID_SUFFIX, MARK_ID_SUFFIX_LEN, true, 1);
+                            if (mdata) clones[n_clones++] = {o.obj_end + 1, mdata, true};
+                        }
                     }
                 }
             } else if (depth > 0) {
@@ -299,10 +393,15 @@ static char* neutralize_recalled_status(const char* content, int* out_marks, int
                 if (is_msgid && v < len && content[v] == '"' &&
                     depth > 0 && containers[depth - 1] == '{') {
                     size_t ve = find_string_end(content, v + 1, len);
-                    if (ve != NONE && ve >= v + 1 + TIP_ID_SUFFIX_LEN &&
-                        std::memcmp(content + ve - TIP_ID_SUFFIX_LEN,
-                                    TIP_ID_SUFFIX, TIP_ID_SUFFIX_LEN) == 0) {
-                        stack[depth - 1].is_tip = true;
+                    if (ve != NONE) {
+                        if (ve >= v + 1 + TIP_ID_SUFFIX_LEN &&
+                            std::memcmp(content + ve - TIP_ID_SUFFIX_LEN,
+                                        TIP_ID_SUFFIX, TIP_ID_SUFFIX_LEN) == 0)
+                            stack[depth - 1].is_tip = true;
+                        if (ve >= v + 1 + MARK_ID_SUFFIX_LEN &&
+                            std::memcmp(content + ve - MARK_ID_SUFFIX_LEN,
+                                        MARK_ID_SUFFIX, MARK_ID_SUFFIX_LEN) == 0)
+                            stack[depth - 1].is_tip = true;
                     }
                 }
                 if (is_status && v < len && content[v] == '5') {
@@ -334,6 +433,7 @@ static char* neutralize_recalled_status(const char* content, int* out_marks, int
 
     int n_marks = 0;
     for (int j = 0; j < n_edits; ++j) if (edits[j].insert) ++n_marks;
+    for (int j = 0; j < n_clones; ++j) if (clones[j].is_mark) ++n_marks;
 
     size_t cap = len + static_cast<size_t>(n_marks) * RECALL_MARK_LEN + 1;
     for (int j = 0; j < n_clones; ++j) cap += std::strlen(clones[j].data) + 1;
@@ -366,13 +466,15 @@ static char* neutralize_recalled_status(const char* content, int* out_marks, int
         }
     }
 
-    // 克隆按插入点降序插入，避免影响前面的偏移
-    for (int j = n_clones - 1; j > 0; --j) {
-        for (int k = 0; k < j; ++k) {
-            if (clones[k].pos < clones[j].pos) {
-                Clone tmp = clones[k]; clones[k] = clones[j]; clones[j] = tmp;
-            }
+    // 克隆按插入点降序稳定排序，避免影响前面的偏移且同位置保持 tip→companion 顺序
+    for (int j = 1; j < n_clones; ++j) {
+        Clone key = clones[j];
+        int k = j - 1;
+        while (k >= 0 && clones[k].pos < key.pos) {
+            clones[k + 1] = clones[k];
+            --k;
         }
+        clones[k + 1] = key;
     }
     for (int j = 0; j < n_clones; ++j) {
         size_t p = clones[j].pos;
