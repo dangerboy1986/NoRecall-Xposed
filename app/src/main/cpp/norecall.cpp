@@ -88,29 +88,37 @@ static size_t find_string_end(const char* s, size_t start, size_t end) {
     return NONE;
 }
 
+static size_t find_bytes(const char* s, size_t start, size_t end,
+                         const char* needle, size_t nlen) {
+    if (end - start < nlen) return NONE;
+    for (size_t i = start; i + nlen <= end; ++i) {
+        if (s[i] == needle[0] && std::memcmp(s + i, needle, nlen) == 0) return i;
+    }
+    return NONE;
+}
+
 static bool contains_bytes(const char* s, size_t start, size_t end,
                            const char* needle, size_t nlen) {
-    if (end - start < nlen) return false;
-    for (size_t i = start; i + nlen <= end; ++i) {
-        if (s[i] == needle[0] && std::memcmp(s + i, needle, nlen) == 0) return true;
-    }
-    return false;
+    return find_bytes(s, start, end, needle, nlen) != NONE;
 }
 
 /**
  * 在 msg.content 的内层 JSON 字符串里定位应插入「（这是被撤回）」的偏移：
- * - 文本消息：\"content\":\"<TEXT>\" 的结束引号前（追加在正文末尾）
- * - 文件消息：\"name\":\"<FILENAME>.<EXT>\" 的扩展名点号前（保留扩展名，不影响下载/打开）
- * - 图片等无可读文件名的消息：返回 NONE，由伴随文本标记兜底
+ * - msgType 1（文本）：\"content\":\"<TEXT>\" 的结束引号前（追加在正文末尾）
+ * - msgType 6（文件）：\"name\":\"<FILENAME>.<EXT>\" 的扩展名点号前（保留扩展名，不影响下载/打开）
+ * - 其他类型（图片 msgType 3、视频、语音等）：一律返回 NONE，
+ *   由紧跟原消息的非持久化伴随文本标记「（这是被撤回）」兜底，
+ *   因为这类气泡只渲染缩略图/播放器，不展示 content.name 等元数据字段。
  */
-static size_t find_inner_mark_insert(const char* s, size_t start, size_t end) {
+static size_t find_inner_mark_insert(const char* s, size_t start, size_t end, int msg_type) {
     static constexpr char CONTENT_PAT[] = "\\\"content\\\":\\\"";
     static constexpr char NAME_PAT[] = "\\\"name\\\":\\\"";
     constexpr size_t CONTENT_LEN = sizeof(CONTENT_PAT) - 1; // 14
     constexpr size_t NAME_LEN = sizeof(NAME_PAT) - 1;       // 11
+    if (msg_type != 1 && msg_type != 6) return NONE;
     if (contains_bytes(s, start, end, RECALL_MARK, RECALL_MARK_LEN)) return NONE;
 
-    for (size_t p = start; p + CONTENT_LEN <= end; ++p) {
+    if (msg_type == 1) for (size_t p = start; p + CONTENT_LEN <= end; ++p) {
         if (std::memcmp(s + p, CONTENT_PAT, CONTENT_LEN) != 0) continue;
         size_t j = p + CONTENT_LEN;
         while (j < end) {
@@ -128,7 +136,7 @@ static size_t find_inner_mark_insert(const char* s, size_t start, size_t end) {
         }
     }
 
-    for (size_t p = start; p + NAME_LEN <= end; ++p) {
+    if (msg_type == 6) for (size_t p = start; p + NAME_LEN <= end; ++p) {
         if (std::memcmp(s + p, NAME_PAT, NAME_LEN) != 0) continue;
         size_t j = p + NAME_LEN;
         size_t dot = NONE;
@@ -298,12 +306,16 @@ static char* build_derived_message(const char* s, size_t start, size_t end,
  * 1) 把原消息对象的 "status":5 改成 "status":0；
  * 2) 在原消息 content 内层 JSON 的 "content" 文本末尾追加「（这是被撤回）」；
  * 3) 在同一数组内紧跟原消息插入一条派生提示消息（status 仍为 5），
- *    使 App 原有的「已撤回一条消息」提示也能同时显示。
+ *    使 App 原有的「已撤回一条消息」提示也能同时显示；
+ * 4) 若回调是单个消息对象（不在数组里）且原消息需要伴随文本标记，
+ *    把该非持久化文本标记通过 out_companion 输出，由回调层紧接原消息再投递一次。
  * 纯字节级结构扫描 + 定点编辑，不重建 JSON、不引入 C++ STL，且幂等。
  */
-static char* neutralize_recalled_status(const char* content, int* out_marks, int* out_tips) {
+static char* neutralize_recalled_status(const char* content, int* out_marks, int* out_tips,
+                                        char** out_companion = nullptr) {
     if (out_marks) *out_marks = 0;
     if (out_tips) *out_tips = 0;
+    if (out_companion) *out_companion = nullptr;
     if (!content) return nullptr;
     if (!std::strstr(content, "\"status\"")) return nullptr;
     if (!std::strstr(content, "\"msgId\"") &&
@@ -313,7 +325,8 @@ static char* neutralize_recalled_status(const char* content, int* out_marks, int
     size_t len = std::strlen(content);
     constexpr int MAX_EDITS = 128;
     constexpr int MAX_CLONES = 32;
-    struct Edit { size_t pos; bool insert; };
+    // op: 0 = status 5→0, 1 = 插入 RECALL_MARK, 2 = 删除旧版写在 name 里的 RECALL_MARK
+    struct Edit { size_t pos; int op; };
     Edit edits[MAX_EDITS];
     int n_edits = 0;
 
@@ -325,10 +338,13 @@ static char* neutralize_recalled_status(const char* content, int* out_marks, int
         size_t obj_start, obj_end;
         size_t status_pos, content_s, content_e;
         bool in_array, is_tip;
+        int msg_type;
+        bool from_last_msg;
     };
     Obj stack[32];
     char containers[32];
     int depth = 0;
+    bool pending_last_msg = false;
 
     size_t i = 0;
     while (i < len) {
@@ -337,7 +353,8 @@ static char* neutralize_recalled_status(const char* content, int* out_marks, int
             if (depth < 32) {
                 bool in_arr = (depth > 0 && containers[depth - 1] == '[');
                 containers[depth] = '{';
-                stack[depth++] = {i, NONE, NONE, NONE, NONE, in_arr, false};
+                stack[depth++] = {i, NONE, NONE, NONE, NONE, in_arr, false, 0, pending_last_msg};
+                pending_last_msg = false;
             }
             ++i;
             continue;
@@ -351,26 +368,47 @@ static char* neutralize_recalled_status(const char* content, int* out_marks, int
             if (depth > 0 && containers[depth - 1] == '{') {
                 Obj o = stack[--depth];
                 o.obj_end = i;
-                if (!o.is_tip && o.status_pos != NONE && n_edits + 2 <= MAX_EDITS) {
-                    edits[n_edits++] = {o.status_pos, false};
-                    bool has_mark = false;
-                    if (o.content_s != NONE) {
-                        size_t ins = find_inner_mark_insert(content, o.content_s, o.content_e);
-                        if (ins != NONE) {
-                            edits[n_edits++] = {ins, true};
-                            has_mark = true;
-                        }
+                if (!o.is_tip && n_edits + 3 <= MAX_EDITS) {
+                    bool has_status5 = (o.status_pos != NONE);
+                    size_t legacy_pos = NONE;
+                    // 一次性迁移：旧版把标记写进图片/视频的 name，剥离后改用伴随文本标记
+                    if (!o.from_last_msg && o.msg_type != 1 && o.msg_type != 6 &&
+                        o.content_s != NONE) {
+                        legacy_pos = find_bytes(content, o.content_s, o.content_e,
+                                                RECALL_MARK, RECALL_MARK_LEN);
                     }
-                    if (o.in_array && n_clones + 2 <= MAX_CLONES) {
+                    if (has_status5 || legacy_pos != NONE) {
+                        if (has_status5) edits[n_edits++] = {o.status_pos, 0};
+                        bool has_mark = false;
+                        if (o.content_s != NONE) {
+                            size_t ins = find_inner_mark_insert(content, o.content_s, o.content_e,
+                                                                o.msg_type);
+                            if (ins != NONE) {
+                                edits[n_edits++] = {ins, 1};
+                                has_mark = true;
+                            }
+                        }
+                        if (legacy_pos != NONE) edits[n_edits++] = {legacy_pos, 2};
                         bool need_companion = !has_mark;
-                        // 先放 tip、再放 companion：同位置插入时 companion 会排在 tip 前面
-                        char* tdata = build_derived_message(content, o.obj_start, o.obj_end,
-                            TIP_ID_SUFFIX, TIP_ID_SUFFIX_LEN, false, need_companion ? 2 : 1);
-                        if (tdata) clones[n_clones++] = {o.obj_end + 1, tdata, false};
-                        if (need_companion) {
-                            char* mdata = build_derived_message(content, o.obj_start, o.obj_end,
+                        if (o.in_array && n_clones + 2 <= MAX_CLONES) {
+                            // 先放 tip、再放 companion：同位置插入时 companion 会排在 tip 前面
+                            // 仅 status:5 的撤回原消息需要派生提示；旧标记迁移只补 companion
+                            if (has_status5) {
+                                char* tdata = build_derived_message(content, o.obj_start, o.obj_end,
+                                    TIP_ID_SUFFIX, TIP_ID_SUFFIX_LEN, false, need_companion ? 2 : 1);
+                                if (tdata) clones[n_clones++] = {o.obj_end + 1, tdata, false};
+                            }
+                            if (need_companion) {
+                                char* mdata = build_derived_message(content, o.obj_start, o.obj_end,
+                                    MARK_ID_SUFFIX, MARK_ID_SUFFIX_LEN, true, 1);
+                                if (mdata) clones[n_clones++] = {o.obj_end + 1, mdata, true};
+                            }
+                        } else if (!o.in_array && !o.from_last_msg && need_companion &&
+                                   out_companion && !*out_companion) {
+                            // 单对象回调无法就地插入数组元素，改为回调层紧接原消息二次投递；
+                            // 会话列表的 lastMsg 摘要不参与（避免把消息对象塞进会话列表回调）
+                            *out_companion = build_derived_message(content, o.obj_start, o.obj_end,
                                 MARK_ID_SUFFIX, MARK_ID_SUFFIX_LEN, true, 1);
-                            if (mdata) clones[n_clones++] = {o.obj_end + 1, mdata, true};
                         }
                     }
                 }
@@ -390,6 +428,19 @@ static char* neutralize_recalled_status(const char* content, int* out_marks, int
                 bool is_status = (e - s == 6 && std::memcmp(content + s, "status", 6) == 0);
                 bool is_content = (e - s == 7 && std::memcmp(content + s, "content", 7) == 0);
                 bool is_msgid = (e - s == 5 && std::memcmp(content + s, "msgId", 5) == 0);
+                bool is_msgtype = (e - s == 7 && std::memcmp(content + s, "msgType", 7) == 0);
+                bool is_lastmsg = (e - s == 7 && std::memcmp(content + s, "lastMsg", 7) == 0);
+                if (is_lastmsg && v < len && content[v] == '{') pending_last_msg = true;
+                if (is_msgtype && v < len && content[v] >= '0' && content[v] <= '9' &&
+                    depth > 0 && containers[depth - 1] == '{') {
+                    int mt = 0;
+                    size_t ve = v;
+                    while (ve < len && content[ve] >= '0' && content[ve] <= '9') {
+                        if (mt < 100000) mt = mt * 10 + (content[ve] - '0');
+                        ++ve;
+                    }
+                    stack[depth - 1].msg_type = mt;
+                }
                 if (is_msgid && v < len && content[v] == '"' &&
                     depth > 0 && containers[depth - 1] == '{') {
                     size_t ve = find_string_end(content, v + 1, len);
@@ -428,12 +479,14 @@ static char* neutralize_recalled_status(const char* content, int* out_marks, int
     }
     if (n_edits == 0) {
         for (int j = 0; j < n_clones; ++j) std::free(clones[j].data);
+        if (out_companion && *out_companion) { std::free(*out_companion); *out_companion = nullptr; }
         return nullptr;
     }
 
     int n_marks = 0;
-    for (int j = 0; j < n_edits; ++j) if (edits[j].insert) ++n_marks;
+    for (int j = 0; j < n_edits; ++j) if (edits[j].op == 1) ++n_marks;
     for (int j = 0; j < n_clones; ++j) if (clones[j].is_mark) ++n_marks;
+    if (out_companion && *out_companion) ++n_marks;
 
     size_t cap = len + static_cast<size_t>(n_marks) * RECALL_MARK_LEN + 1;
     for (int j = 0; j < n_clones; ++j) cap += std::strlen(clones[j].data) + 1;
@@ -455,12 +508,18 @@ static char* neutralize_recalled_status(const char* content, int* out_marks, int
     for (int j = 0; j < n_edits; ++j) {
         size_t p = edits[j].pos;
         if (p >= len) continue;
-        if (edits[j].insert) {
+        if (edits[j].op == 1) {
             std::memmove(buf + p + RECALL_MARK_LEN, buf + p, len - p + 1);
             std::memcpy(buf + p, RECALL_MARK, RECALL_MARK_LEN);
             len += RECALL_MARK_LEN;
             for (int c = 0; c < n_clones; ++c)
                 if (clones[c].pos > p) clones[c].pos += RECALL_MARK_LEN;
+        } else if (edits[j].op == 2) {
+            if (p + RECALL_MARK_LEN > len) continue;
+            std::memmove(buf + p, buf + p + RECALL_MARK_LEN, len - p - RECALL_MARK_LEN + 1);
+            len -= RECALL_MARK_LEN;
+            for (int c = 0; c < n_clones; ++c)
+                if (clones[c].pos > p) clones[c].pos -= RECALL_MARK_LEN;
         } else {
             buf[p] = '0';
         }
@@ -487,7 +546,7 @@ static char* neutralize_recalled_status(const char* content, int* out_marks, int
         std::free(clones[j].data);
     }
     if (out_marks) *out_marks = n_marks;
-    if (out_tips) *out_tips = n_clones;
+    if (out_tips) *out_tips = n_clones + ((out_companion && *out_companion) ? 1 : 0);
     return buf;
 }
 
@@ -498,15 +557,21 @@ static void norecall_unified_cb(const char* result, const char* content, void* e
     if (calls <= 2)
         LOGI("UNIFIED CB ENTER #%d content_len=%zu", calls, content ? std::strlen(content) : 0);
     int marks = 0, tips = 0;
-    char* buf = neutralize_recalled_status(content, &marks, &tips);
+    char* companion = nullptr;
+    char* buf = neutralize_recalled_status(content, &marks, &tips, &companion);
     int cnt = 0;
     if (buf) {
         cnt = __atomic_add_fetch(&g_neutralized, 1, __ATOMIC_RELAXED);
-        if (cnt <= 5 || cnt % 20 == 0)
-            LOGI("NEUTRALIZED+MARKED+TIP marks=%d tips=%d in onUnifiedCallback (count=%d)",
-                 marks, tips, cnt);
+        if (cnt <= 5 || cnt % 20 == 0 || companion)
+            LOGI("NEUTRALIZED+MARKED+TIP marks=%d tips=%d companion=%d in onUnifiedCallback (count=%d)",
+                 marks, tips, companion ? 1 : 0, cnt);
     }
     g_orig_unified(result, buf ? buf : content, extra);
+    if (companion) {
+        // 单对象回调无法就地扩展数组，紧接原消息再投递一次非持久化文本标记
+        g_orig_unified(result, companion, extra);
+        std::free(companion);
+    }
     if (buf) std::free(buf);
 }
 
@@ -517,15 +582,20 @@ static void norecall_event_cb(const char* content, void* extra) {
     if (calls <= 2)
         LOGI("EVENT CB ENTER #%d len=%zu", calls, content ? std::strlen(content) : 0);
     int marks = 0, tips = 0;
-    char* buf = neutralize_recalled_status(content, &marks, &tips);
+    char* companion = nullptr;
+    char* buf = neutralize_recalled_status(content, &marks, &tips, &companion);
     int cnt = 0;
     if (buf) {
         cnt = __atomic_add_fetch(&g_neutralized, 1, __ATOMIC_RELAXED);
-        if (cnt <= 5 || cnt % 20 == 0)
-            LOGI("NEUTRALIZED+MARKED+TIP marks=%d tips=%d in onEventCallback (count=%d)",
-                 marks, tips, cnt);
+        if (cnt <= 5 || cnt % 20 == 0 || companion)
+            LOGI("NEUTRALIZED+MARKED+TIP marks=%d tips=%d companion=%d in onEventCallback (count=%d)",
+                 marks, tips, companion ? 1 : 0, cnt);
     }
     g_orig_event(buf ? buf : content, extra);
+    if (companion) {
+        g_orig_event(companion, extra);
+        std::free(companion);
+    }
     if (buf) std::free(buf);
 }
 
