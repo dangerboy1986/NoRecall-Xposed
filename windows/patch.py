@@ -5,10 +5,13 @@
 原理：在 Electron 主进程 main.js 的 le()（native 回调 JSON 唯一解析入口）
 注入 isCanceled 中和逻辑，恢复被撤回消息的原文并追加「（这是被撤回）」。
 用法：
-  python patch.py apply    打补丁（自动备份原 app.asar）
-  python patch.py restore  从备份还原
-  python patch.py status   查看补丁状态
-  python patch.py verify   校验补丁完整性
+  直接双击 exe（无参数）：
+    - 若 exe 放在融合通信安装目录下，自动检测并打补丁，返回适配成功提示
+    - 否则提供「文件夹选择窗口 / 手动输入安装目录」进行适配
+  python patch.py apply [安装目录|app.asar]   打补丁（自动备份原 app.asar）
+  python patch.py restore [安装目录|app.asar] 从备份还原
+  python patch.py status [安装目录|app.asar]  查看补丁状态
+  python patch.py verify [安装目录|app.asar]  校验补丁完整性
 """
 import json
 import os
@@ -17,7 +20,8 @@ import struct
 import sys
 import time
 
-DEFAULT_ASAR = r"D:\software\XFRHTX\resources\app.asar"
+DEFAULT_INSTALL_DIR = r"D:\software\XFRHTX"
+DEFAULT_ASAR = os.path.join(DEFAULT_INSTALL_DIR, "resources", "app.asar")
 BACKUP_SUFFIX = ".norecall.bak"
 TMP_SUFFIX = ".norecall.tmp"
 MARK = "/*__NORECALL_WIN_PATCH_V1__*/"
@@ -215,6 +219,203 @@ def do_verify(asar):
     return 0 if ok else 1
 
 
+# ---------- 安装目录自动检测 / 手动选择 ----------
+
+def exe_dir():
+    """exe 所在目录（源码运行时为 patch.py 所在目录）"""
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def asar_from_install_dir(path):
+    """接受安装目录或 app.asar 文件，返回 (asar_path, install_dir)；无法识别返回 (None, 规范化路径)"""
+    p = os.path.abspath(os.path.expanduser(str(path).strip().strip('"').strip("'")))
+    if os.path.isdir(p):
+        return os.path.join(p, "resources", "app.asar"), p
+    if os.path.isfile(p) and os.path.basename(p).lower() == "app.asar":
+        return p, os.path.dirname(os.path.dirname(p))
+    return None, p
+
+
+def probe_asar(asar):
+    """校验 app.asar 是否是可适配的融合通信版本，返回 (ok, 说明)"""
+    if not os.path.isfile(asar):
+        return False, "未找到 " + asar
+    try:
+        with open(asar, "rb") as f:
+            hdr, base, _ = read_asar_header(f)
+            main = read_main_js(f, hdr, base)
+    except Exception as e:
+        return False, "app.asar 解析失败：%s" % e
+    patched = MARK.encode() in main
+    if not patched and main.count(ANCHOR.encode()) != 1:
+        return False, "app.asar 版本不匹配（未找到 le() 锚点，可能不是融合通信 8.4.4）"
+    return True, "已打补丁" if patched else "待打补丁"
+
+
+def auto_detect():
+    """仅检测 exe 所在目录，返回 (asar, install_dir, 来源, 状态)；未命中返回 None"""
+    d = exe_dir()
+    asar, install = asar_from_install_dir(d)
+    if not asar or not os.path.isfile(asar):
+        return None
+    ok, info = probe_asar(asar)
+    if ok:
+        return asar, install, "exe 所在目录", info
+    print("  [!] exe 所在目录命中但不可适配：%s" % info)
+    return None
+
+
+def pick_directory_gui():
+    """弹出 Windows 原生文件夹选择框（shell32，无第三方依赖）；取消/失败返回 None"""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class BROWSEINFOW(ctypes.Structure):
+            _fields_ = [
+                ("hwndOwner", wintypes.HWND),
+                ("pidlRoot", ctypes.c_void_p),
+                ("pszDisplayName", ctypes.c_wchar * 260),
+                ("lpszTitle", ctypes.c_wchar_p),
+                ("ulFlags", wintypes.UINT),
+                ("lpfn", ctypes.c_void_p),
+                ("lParam", wintypes.LPARAM),
+                ("iImage", ctypes.c_int),
+            ]
+
+        shell32 = ctypes.windll.shell32
+        ole32 = ctypes.windll.ole32
+        shell32.SHBrowseForFolderW.argtypes = [ctypes.POINTER(BROWSEINFOW)]
+        shell32.SHBrowseForFolderW.restype = ctypes.c_void_p
+        shell32.SHGetPathFromIDListW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+        shell32.SHGetPathFromIDListW.restype = wintypes.BOOL
+        ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+        ole32.CoTaskMemFree.restype = None
+
+        bi = BROWSEINFOW()
+        bi.lpszTitle = "选择融合通信安装目录（其下应包含 resources\\app.asar）"
+        # BIF_RETURNONLYFSDIRS | BIF_EDITBOX | BIF_NEWDIALOGSTYLE | BIF_NONEWFOLDERBUTTON
+        bi.ulFlags = 0x0001 | 0x0010 | 0x0040 | 0x0200
+
+        ole32.CoInitialize(None)
+        try:
+            pidl = shell32.SHBrowseForFolderW(ctypes.byref(bi))
+            if not pidl:
+                return None
+            buf = ctypes.create_unicode_buffer(260)
+            ok = shell32.SHGetPathFromIDListW(pidl, buf)
+            ole32.CoTaskMemFree(pidl)
+            return buf.value if ok else None
+        finally:
+            ole32.CoUninitialize()
+    except Exception:
+        return None
+
+
+def interactive_choose_dir():
+    """返回用户选择的原始路径字符串，取消/退出返回 None"""
+    print("")
+    print("[!] 未自动找到融合通信安装目录，请手动指定：")
+    print("  1) 打开文件夹选择窗口选择安装目录")
+    print("  2) 手动输入安装目录（可直接把文件夹拖进此窗口）")
+    print("  3) 使用默认目录 " + DEFAULT_INSTALL_DIR)
+    print("  4) 退出")
+    while True:
+        try:
+            choice = input("请选择 [1/2/3/4]，默认 1：").strip()
+        except (EOFError, KeyboardInterrupt):
+            return None
+        if choice in ("", "1"):
+            d = pick_directory_gui()
+            if d:
+                return d
+            print("  [!] 文件夹选择窗口不可用或未选择，请改用手动输入。")
+            continue
+        if choice == "2":
+            try:
+                v = input("请输入融合通信安装目录（例如 D:\\software\\XFRHTX）：").strip()
+            except (EOFError, KeyboardInterrupt):
+                return None
+            return v or None
+        if choice == "3":
+            return DEFAULT_INSTALL_DIR
+        if choice in ("4", "q", "Q"):
+            return None
+        print("  [!] 输入无效，请输入 1、2、3 或 4。")
+
+
+def print_success(asar, install_dir):
+    print("")
+    print("=" * 60)
+    print("[SUCCESS] 适配成功！融合通信防撤回补丁已生效就绪。")
+    print("  安装目录 : " + install_dir)
+    print("  补丁文件 : " + asar)
+    print("  补丁状态 : 已应用并通过完整性校验")
+    print("  现在可以启动融合通信，被撤回消息将显示原文并带「（这是被撤回）」标记。")
+    print("=" * 60)
+
+
+def run_adapt(asar, install_dir):
+    ok, info = probe_asar(asar)
+    if not ok:
+        print("[FAIL] 适配失败：" + info)
+        return 1
+    code = do_apply(asar)
+    if code != 0:
+        return code
+    code = do_verify(asar)
+    if code != 0:
+        print("[FAIL] 补丁完整性校验失败")
+        return 1
+    print_success(asar, install_dir)
+    return 0
+
+
+def interactive_main():
+    print("=" * 60)
+    print("  消防融合通信 Windows 防撤回补丁 1.0.1")
+    print("=" * 60)
+    print("[*] 自动检测 exe 所在目录：" + exe_dir())
+    hit = auto_detect()
+    if hit:
+        asar, install, label, info = hit
+        print("  [OK] %s：%s（%s）" % (label, install, info))
+        return run_adapt(asar, install)
+    print("  [-] exe 不在融合通信安装目录下，或未检测到可用的 app.asar。")
+
+    while True:
+        raw = interactive_choose_dir()
+        if raw is None:
+            print("[i] 已退出，未做任何修改。")
+            return 1
+        asar, install = asar_from_install_dir(raw)
+        if not asar:
+            print("[FAIL] 路径无效：%s" % raw)
+            print("       请指定包含 resources\\app.asar 的安装目录，或直接指定 app.asar 文件。")
+            continue
+        ok, info = probe_asar(asar)
+        if not ok:
+            print("[FAIL] 适配失败：%s" % info)
+            print("       目录：%s" % install)
+            continue
+        return run_adapt(asar, install)
+
+
+def resolve_target(arg):
+    """把命令行参数解析为 asar 路径；未传参时按自动检测顺序"""
+    if arg:
+        asar, install = asar_from_install_dir(arg)
+        if not asar:
+            raise RuntimeError("invalid path: " + arg)
+        return asar
+    hit = auto_detect()
+    if hit:
+        return hit[0]
+    return DEFAULT_ASAR
+
+
 if __name__ == "__main__":
     if os.name == "nt":
         try:
@@ -228,27 +429,31 @@ if __name__ == "__main__":
         except Exception:
             pass
     frozen = bool(getattr(sys, "frozen", False))
-    cmd = sys.argv[1] if len(sys.argv) > 1 else ("apply" if frozen else "status")
-    asar = sys.argv[2] if len(sys.argv) > 2 else DEFAULT_ASAR
+    args = sys.argv[1:]
+    cmd = args[0] if args else "interactive"
     code = 0
     try:
-        if cmd == "apply":
-            code = do_apply(asar)
-        elif cmd == "restore":
-            code = do_restore(asar)
-        elif cmd == "status":
-            do_status(asar)
-        elif cmd == "verify":
-            code = do_verify(asar)
+        if cmd == "interactive":
+            code = interactive_main()
         else:
-            print("usage: NoRecall-Win-1.0.1.exe [apply|restore|status|verify] [asar_path]")
-            code = 2
+            asar = resolve_target(args[1] if len(args) > 1 else None)
+            if cmd == "apply":
+                code = run_adapt(asar, os.path.dirname(os.path.dirname(asar)))
+            elif cmd == "restore":
+                code = do_restore(asar)
+            elif cmd == "status":
+                do_status(asar)
+            elif cmd == "verify":
+                code = do_verify(asar)
+            else:
+                print("usage: NoRecall-Win-1.0.1.exe [apply|restore|status|verify] [安装目录|app.asar]")
+                code = 2
     except Exception as e:
         import traceback
         print("[ERROR]", repr(e))
         traceback.print_exc()
         code = 1
-    if frozen and len(sys.argv) == 1:
+    if frozen and len(args) == 0:
         try:
             input("Press Enter to exit...")
         except Exception:
